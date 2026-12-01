@@ -8,6 +8,9 @@
 package app.morphe.extension.music.patches;
 
 import android.media.AudioAttributes;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.os.RemoteException;
 import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
@@ -22,6 +25,16 @@ import app.morphe.extension.shared.Logger;
  * and at alarm time asks the media session to play {@code morphe:alarm:playlist:<playlist ID>}.
  * The playlist then plays in order on the alarm stream: at alarm volume, and on the speaker
  * even when headphones are connected.
+ * <p>
+ * Alarm playback lasts until another app pauses or stops the session or plays something else,
+ * as the alarm app does when the alarm is dismissed. An alarm app that sends a binder of its own
+ * with the request ({@link #ALARM_TOKEN_EXTRA}) keeps alarm playback for as long as its process
+ * lives, so an alarm can ring until it is answered. Without one, alarm playback also ends after
+ * {@link #ALARM_PLAYBACK_MAX_MS}.
+ * <p>
+ * Only AudioTracks created during alarm playback play on the alarm stream. The alarm app should
+ * stop the session just before its request: YTM keeps the AudioTrack of paused playback, and
+ * would otherwise play the alarm through it, on the media stream.
  */
 @SuppressWarnings("unused")
 public final class AlarmAppPlaybackPatch {
@@ -30,13 +43,21 @@ public final class AlarmAppPlaybackPatch {
     static final String ALARM_PLAYLIST_MEDIA_ID_PREFIX = "morphe:alarm:playlist:";
 
     /**
-     * Alarm playback ends when another app pauses or stops the session, or after this long,
-     * so normal playback never stays on the alarm stream if the alarm app does not stop it.
+     * Extras key of an alarm request for a binder of the alarm app. Alarm playback then ends
+     * when the alarm app's process dies, so normal playback never stays on the alarm stream
+     * after the alarm app crashes or is force stopped.
+     */
+    static final String ALARM_TOKEN_EXTRA = "app.morphe.music.ALARM_TOKEN";
+
+    /**
+     * Without a binder of the alarm app, alarm playback ends after this long, so normal playback
+     * never stays on the alarm stream if the alarm app does not stop it.
      */
     static final long ALARM_PLAYBACK_MAX_MS = 15 * 60 * 1000;
 
-    /** {@link SystemClock#elapsedRealtime()} when alarm playback ends, or 0 without alarm playback. */
-    private static volatile long alarmPlaybackEndsAt;
+    /** The current alarm playback, or null. */
+    @Nullable
+    private static volatile AlarmPlayback alarmPlayback;
 
     private AlarmAppPlaybackPatch() {
     }
@@ -47,7 +68,7 @@ public final class AlarmAppPlaybackPatch {
      * @return The media ID for YTM to play.
      */
     @Nullable
-    public static String onPlayFromMediaId(@Nullable String mediaId) {
+    public static String onPlayFromMediaId(@Nullable String mediaId, @Nullable Bundle extras) {
         try {
             String playlistId = alarmPlaylistId(mediaId);
             if (playlistId == null) {
@@ -62,8 +83,13 @@ public final class AlarmAppPlaybackPatch {
                 return mediaId;
             }
 
-            startAlarmPlayback(SystemClock.elapsedRealtime());
-            Logger.printDebug(() -> "Alarm playback of playlist: " + playlistId);
+            IBinder token = alarmToken(extras);
+            if (startAlarmPlayback(token, SystemClock.elapsedRealtime())) {
+                Logger.printDebug(() -> "Alarm playback of playlist: " + playlistId
+                        + (token == null ? " (no binder of the alarm app, so for a limited time)" : ""));
+            } else {
+                Logger.printInfo(() -> "The alarm app is gone; playing playlist as media: " + playlistId);
+            }
             return playlistMediaId;
         } catch (Exception ex) {
             Logger.printException(() -> "onPlayFromMediaId failure", ex);
@@ -109,16 +135,102 @@ public final class AlarmAppPlaybackPatch {
         return playlistId.isEmpty() ? null : playlistId;
     }
 
-    static void startAlarmPlayback(long nowMs) {
-        alarmPlaybackEndsAt = nowMs + ALARM_PLAYBACK_MAX_MS;
+    /**
+     * @return The binder the alarm app sent with its request, or null if it sent none.
+     */
+    @Nullable
+    private static IBinder alarmToken(@Nullable Bundle extras) {
+        if (extras == null) {
+            return null;
+        }
+        try {
+            return extras.getBinder(ALARM_TOKEN_EXTRA);
+        } catch (Exception ex) {
+            Logger.printException(() -> "Could not read the alarm app's binder", ex);
+            return null;
+        }
+    }
+
+    /**
+     * Starts alarm playback, replacing any earlier one: until the alarm app's process dies if it
+     * sent a binder ({@code token}), otherwise for at most {@link #ALARM_PLAYBACK_MAX_MS}.
+     *
+     * @return False if the alarm app's process is gone already, so there is no alarm playback.
+     */
+    static boolean startAlarmPlayback(@Nullable IBinder token, long nowMs) {
+        AlarmPlayback playback = new AlarmPlayback(token, nowMs + ALARM_PLAYBACK_MAX_MS);
+        if (token != null) {
+            try {
+                token.linkToDeath(playback, 0);
+            } catch (RemoteException ex) {
+                endAlarmPlayback();
+                return false;
+            }
+        }
+        replaceAlarmPlayback(playback);
+        return true;
     }
 
     static void endAlarmPlayback() {
-        alarmPlaybackEndsAt = 0;
+        replaceAlarmPlayback(null);
     }
 
     static boolean isAlarmPlayback(long nowMs) {
-        final long endsAt = alarmPlaybackEndsAt;
-        return endsAt != 0 && nowMs < endsAt;
+        AlarmPlayback playback = alarmPlayback;
+        return playback != null && playback.isActive(nowMs);
+    }
+
+    private static void replaceAlarmPlayback(@Nullable AlarmPlayback next) {
+        AlarmPlayback previous;
+        synchronized (AlarmAppPlaybackPatch.class) {
+            previous = alarmPlayback;
+            alarmPlayback = next;
+        }
+        if (previous != null && previous != next) {
+            previous.unlinkToDeath();
+        }
+    }
+
+    /** Ends alarm playback if it is still {@code playback}, and not a later one. */
+    private static void endAlarmPlayback(AlarmPlayback playback) {
+        synchronized (AlarmAppPlaybackPatch.class) {
+            if (alarmPlayback == playback) {
+                alarmPlayback = null;
+            }
+        }
+    }
+
+    private static final class AlarmPlayback implements IBinder.DeathRecipient {
+        /** The alarm app's binder, or null if it sent none. */
+        @Nullable
+        private final IBinder token;
+        /** {@link SystemClock#elapsedRealtime()} when alarm playback ends without a binder. */
+        private final long endsAt;
+
+        AlarmPlayback(@Nullable IBinder token, long endsAt) {
+            this.token = token;
+            this.endsAt = endsAt;
+        }
+
+        boolean isActive(long nowMs) {
+            return token != null ? token.isBinderAlive() : nowMs < endsAt;
+        }
+
+        void unlinkToDeath() {
+            if (token == null) {
+                return;
+            }
+            try {
+                token.unlinkToDeath(this, 0);
+            } catch (RuntimeException ex) {
+                // Not linked anymore, as after the alarm app died.
+            }
+        }
+
+        /** The alarm app's process died. Called on a binder thread. */
+        @Override
+        public void binderDied() {
+            endAlarmPlayback(this);
+        }
     }
 }

@@ -34,12 +34,13 @@ val alarmAppPlaybackPatch = patch(
     compatibleWith(COMPATIBILITY_YOUTUBE_MUSIC)
 
     execute {
-        // The alarm app plays "morphe:alarm:playlist:<playlist ID>". The extension turns it into the
-        // media ID of that playlist and starts alarm playback. Any other media ID ends alarm playback.
+        // The alarm app plays "morphe:alarm:playlist:<playlist ID>", with a binder of its own in the
+        // extras. The extension turns it into the media ID of that playlist and starts alarm playback,
+        // which lasts while the alarm app lives. Any other media ID ends alarm playback.
         MediaSessionPlayFromMediaIdFingerprint.method.addInstructions(
             0,
             """
-                invoke-static/range { p1 .. p1 }, $EXTENSION_CLASS->onPlayFromMediaId(Ljava/lang/String;)Ljava/lang/String;
+                invoke-static/range { p1 .. p2 }, $EXTENSION_CLASS->onPlayFromMediaId(Ljava/lang/String;Landroid/os/Bundle;)Ljava/lang/String;
                 move-result-object p1
             """
         )
