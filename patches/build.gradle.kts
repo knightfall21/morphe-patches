@@ -173,6 +173,21 @@ tasks {
         }
     }
 
+    register<JavaExec>("validateAlarmAppPlayback") {
+        description = "Applies Alarm app playback to a supplied YouTube Music APK and verifies it with Android SDK tools"
+        group = "verification"
+
+        dependsOn("testClasses")
+        classpath = sourceSets["test"].runtimeClasspath
+        mainClass.set("app.morphe.patches.music.misc.alarm.AlarmAppPlaybackDeviceBuildKt")
+
+        doFirst {
+            val apk = providers.gradleProperty("alarmAppPlaybackApk").orNull
+                ?: throw GradleException("validateAlarmAppPlayback requires -PalarmAppPlaybackApk=/absolute/path/to/ytm.apk")
+            setArgs(listOf(apk))
+        }
+    }
+
     register<JavaExec>("validatePlaylistQueue") {
         description = "Applies Native playlist queue to a stock APK and verifies it with Android SDK tools"
         group = "verification"

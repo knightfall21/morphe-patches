@@ -267,6 +267,12 @@ public final class AndroidAutoPatch {
     private static final String LIBRARY_PREFIX = "morphe-aa-library://collection/";
     private static final String FORCE_REFRESH = "com.google.android.apps.youtube.music.mediabrowser.force_refresh";
 
+    /**
+     * Description extra of a Library playlist with its playlist ID, so other apps can keep the
+     * playlist and play it later ({@link AlarmAppPlaybackPatch}).
+     */
+    public static final String PLAYLIST_ID_EXTRA = "app.morphe.music.PLAYLIST_ID";
+
     public static final String PLAYLISTS_TITLE_RESOURCE_STRING
             = ResourceUtils.getString("library_playlists_shelf_title");
     private static final String PODCASTS_TITLE_RESOURCE_NAME = "offline_podcasts_shelf_title";
@@ -602,11 +608,14 @@ public final class AndroidAutoPatch {
         String title = titleText == null ? "" : titleText.toString();
         if (title.isEmpty()) return;
         // Phone page IDs prefix playback playlist IDs with "VL".
-        String mediaId = createPlaylistMediaId(playlistBrowseId.substring(2));
+        String playlistId = playlistBrowseId.substring(2);
+        String mediaId = createPlaylistMediaId(playlistId);
+        Bundle extras = new Bundle();
+        extras.putString(PLAYLIST_ID_EXTRA, playlistId);
         // Keep the playlist available if its subtitle or artwork cannot be read.
         MediaDescriptionCompat description = new MediaDescriptionCompat(
                 mediaId, title, subtitleOrEmpty(libraryItem), null, null,
-                artworkUriOrNull(libraryItem), null, null);
+                artworkUriOrNull(libraryItem), extras, null);
         MediaBrowserCompat.MediaItem playlist = new MediaBrowserCompat.MediaItem(
                 description, MediaBrowserCompat.MediaItem.FLAG_PLAYABLE);
 
